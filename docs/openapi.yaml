@@ -1,0 +1,426 @@
+openapi: 3.1.0
+info:
+  title: Consumer Credit API
+  version: 1.0.0
+  description: >
+    API de créditos de consumo. Los montos se envían como número o texto con máximo 2 decimales
+    y se responden siempre como texto para no perder precisión. Los mensajes de error van en inglés.
+servers:
+  - url: http://localhost:8000
+
+paths:
+  /health:
+    get:
+      summary: Estado de la aplicación y de la base de datos
+      responses:
+        "200":
+          description: La aplicación responde y la base está disponible
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, const: ok }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /api/v1/loans/simulate:
+    post:
+      summary: Simula la tabla de amortización sin guardar nada
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SimulationRequest" }
+            example:
+              amount: "20000000"
+              rate_percent: "24"
+              rate_type: NMV
+              term_months: 12
+              amortization_type: CUOTA_FIJA
+              start_date: "2026-03-01"
+      responses:
+        "200":
+          description: Tabla completa con totales
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Simulation" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+
+  /api/v1/loans:
+    post:
+      summary: Crea y desembolsa un crédito
+      description: >
+        Valida score, mora vigente, capacidad de endeudamiento y usura. Genera el plan de pagos
+        y el comprobante de desembolso.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/LoanRequest" }
+            example:
+              client_id: 1
+              amount: "20000000"
+              rate_percent: "24"
+              rate_type: NMV
+              term_months: 12
+              amortization_type: CUOTA_FIJA
+              disbursement_date: "2026-03-01"
+      responses:
+        "201":
+          description: Crédito desembolsado
+          headers:
+            Location:
+              description: URL del extracto del crédito
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Loan" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422":
+          description: >
+            loan_rejected (con la lista de motivos: credit_score_too_low, overdue_loans,
+            debt_capacity_exceeded, usury_rate_exceeded), invalid_date o usury_rate_unavailable
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /api/v1/loans/{loan_id}/payments:
+    post:
+      summary: Registra y aplica un pago
+      description: >
+        Idempotente por method y reference. Aplica en orden costas, seguros, mora, intereses
+        corrientes y capital. El excedente sobre la siguiente cuota se abona a capital y baja
+        las cuotas restantes.
+      parameters:
+        - { $ref: "#/components/parameters/LoanId" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PaymentRequest" }
+            example:
+              amount: "1891191.93"
+              reference: PSE-000123
+              method: PSE
+              payment_date: "2026-04-01"
+      responses:
+        "201":
+          description: Pago aplicado
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PaymentResult" }
+        "200":
+          description: Reintento del mismo pago, devuelve el original sin aplicar de nuevo
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PaymentResult" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: reference_conflict, la referencia ya se usó con otro valor o crédito
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "422":
+          description: invalid_date, backdated_payment, closed_loan u overpayment
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /api/v1/loans/{loan_id}/statement:
+    get:
+      summary: Extracto del crédito a una fecha
+      parameters:
+        - { $ref: "#/components/parameters/LoanId" }
+        - name: as_of
+          in: query
+          description: Fecha de consulta, por defecto hoy. Puede ser futura para proyectar la mora.
+          schema: { type: string, format: date }
+      responses:
+        "200":
+          description: Extracto
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Statement" }
+        "400": { $ref: "#/components/responses/ValidationError" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422":
+          description: invalid_date, la fecha es anterior al último movimiento
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+components:
+  parameters:
+    LoanId:
+      name: loan_id
+      in: path
+      required: true
+      schema: { type: integer }
+
+  responses:
+    ValidationError:
+      description: validation_error, cuerpo o parámetros inválidos
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: client_not_found o loan_not_found
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    InternalError:
+      description: internal_error
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    MoneyInput:
+      type: [string, number]
+      description: Mayor que cero, máximo 2 decimales
+    Money:
+      type: string
+      pattern: '^-?\d+\.\d{2}$'
+    Percent:
+      type: string
+      pattern: '^\d+\.\d{6}$'
+    Date:
+      type: string
+      format: date
+      description: Entre 2000-01-01 y 2100-12-31
+    RateType:
+      type: string
+      enum: [EA, NMV]
+    AmortizationType:
+      type: string
+      enum: [CUOTA_FIJA, ABONO_CONSTANTE]
+    LoanStatus:
+      type: string
+      enum: [RADICADO, APROBADO, DESEMBOLSADO, AL_DIA, EN_MORA, REESTRUCTURADO, CASTIGADO, PAGADO]
+    InstallmentStatus:
+      type: string
+      enum: [PENDIENTE, PARCIAL, PAGADA]
+    PaymentMethod:
+      type: string
+      enum: [PSE, CONSIGNACION, DEBITO_AUTOMATICO, CORRESPONSAL]
+    Concept:
+      type: string
+      enum: [COSTAS, SEGURO, OTROS, MORA, CORRIENTE, CAPITAL, ABONO_CAPITAL]
+
+    SimulationRequest:
+      type: object
+      additionalProperties: false
+      required: [amount, rate_percent, rate_type, term_months, amortization_type]
+      properties:
+        amount: { $ref: "#/components/schemas/MoneyInput" }
+        rate_percent: { type: [string, number], description: Tasa anual en porcentaje, de 0 a 200 }
+        rate_type: { $ref: "#/components/schemas/RateType" }
+        term_months: { type: integer, minimum: 1, maximum: 360 }
+        amortization_type: { $ref: "#/components/schemas/AmortizationType" }
+        insurance_rate_percent: { type: [string, number], default: 0, description: Mensual sobre saldo, de 0 a 5 }
+        start_date: { $ref: "#/components/schemas/Date" }
+
+    LoanRequest:
+      type: object
+      additionalProperties: false
+      required: [client_id, amount, rate_percent, rate_type, term_months, amortization_type]
+      properties:
+        client_id: { type: integer, minimum: 1 }
+        amount: { $ref: "#/components/schemas/MoneyInput" }
+        rate_percent: { type: [string, number], description: Tasa anual en porcentaje, de 0 a 200 }
+        rate_type: { $ref: "#/components/schemas/RateType" }
+        term_months: { type: integer, minimum: 1, maximum: 360 }
+        amortization_type: { $ref: "#/components/schemas/AmortizationType" }
+        insurance_rate_percent: { type: [string, number], default: 0, description: Mensual sobre saldo, de 0 a 5 }
+        disbursement_date: { $ref: "#/components/schemas/Date" }
+
+    PaymentRequest:
+      type: object
+      additionalProperties: false
+      required: [amount, reference, method]
+      properties:
+        amount: { $ref: "#/components/schemas/MoneyInput" }
+        reference: { type: string, minLength: 1, maxLength: 80, description: Sin caracteres de control }
+        method: { $ref: "#/components/schemas/PaymentMethod" }
+        payment_date: { $ref: "#/components/schemas/Date" }
+
+    Totals:
+      type: object
+      required: [principal, interest, insurance, total_to_pay]
+      properties:
+        principal: { $ref: "#/components/schemas/Money" }
+        interest: { $ref: "#/components/schemas/Money" }
+        insurance: { $ref: "#/components/schemas/Money" }
+        total_to_pay: { $ref: "#/components/schemas/Money" }
+
+    ScheduleRow:
+      type: object
+      required: [number, due_date, principal, interest, insurance, total, balance]
+      properties:
+        number: { type: integer }
+        due_date: { $ref: "#/components/schemas/Date" }
+        principal: { $ref: "#/components/schemas/Money" }
+        interest: { $ref: "#/components/schemas/Money" }
+        insurance: { $ref: "#/components/schemas/Money" }
+        total: { $ref: "#/components/schemas/Money" }
+        balance: { $ref: "#/components/schemas/Money" }
+
+    Simulation:
+      type: object
+      required: [amount, rate_type, rate_percent, monthly_rate_percent, effective_annual_percent,
+                 term_months, amortization_type, totals, schedule]
+      properties:
+        amount: { $ref: "#/components/schemas/Money" }
+        rate_type: { $ref: "#/components/schemas/RateType" }
+        rate_percent: { $ref: "#/components/schemas/Percent" }
+        monthly_rate_percent: { $ref: "#/components/schemas/Percent" }
+        effective_annual_percent: { $ref: "#/components/schemas/Percent" }
+        term_months: { type: integer }
+        amortization_type: { $ref: "#/components/schemas/AmortizationType" }
+        totals: { $ref: "#/components/schemas/Totals" }
+        schedule:
+          type: array
+          items: { $ref: "#/components/schemas/ScheduleRow" }
+
+    Loan:
+      type: object
+      required: [id, client_id, status, requested_amount, approved_amount, outstanding_principal,
+                 rate_type, rate_percent, monthly_rate_percent, effective_annual_percent,
+                 term_months, amortization_type, insurance_rate_percent, disbursement_date,
+                 totals, schedule]
+      properties:
+        id: { type: integer }
+        client_id: { type: integer }
+        status: { $ref: "#/components/schemas/LoanStatus" }
+        requested_amount: { $ref: "#/components/schemas/Money" }
+        approved_amount: { $ref: "#/components/schemas/Money" }
+        outstanding_principal: { $ref: "#/components/schemas/Money" }
+        rate_type: { $ref: "#/components/schemas/RateType" }
+        rate_percent: { $ref: "#/components/schemas/Percent" }
+        monthly_rate_percent: { $ref: "#/components/schemas/Percent" }
+        effective_annual_percent: { $ref: "#/components/schemas/Percent" }
+        term_months: { type: integer }
+        amortization_type: { $ref: "#/components/schemas/AmortizationType" }
+        insurance_rate_percent: { $ref: "#/components/schemas/Percent" }
+        disbursement_date: { $ref: "#/components/schemas/Date" }
+        totals: { $ref: "#/components/schemas/Totals" }
+        schedule:
+          type: array
+          items: { $ref: "#/components/schemas/ScheduleRow" }
+
+    PaymentResult:
+      type: object
+      required: [payment, replayed, applied_by_concept, allocations, loan]
+      properties:
+        payment:
+          type: object
+          required: [id, loan_id, amount, payment_date, method, reference, status]
+          properties:
+            id: { type: integer }
+            loan_id: { type: integer }
+            amount: { $ref: "#/components/schemas/Money" }
+            payment_date: { $ref: "#/components/schemas/Date" }
+            method: { $ref: "#/components/schemas/PaymentMethod" }
+            reference: { type: string }
+            status: { type: string, enum: [APLICADO, ANULADO] }
+        replayed: { type: boolean }
+        applied_by_concept:
+          type: object
+          propertyNames: { $ref: "#/components/schemas/Concept" }
+          additionalProperties: { $ref: "#/components/schemas/Money" }
+        allocations:
+          type: array
+          items:
+            type: object
+            required: [concept, amount, installment_number, legal_cost_id]
+            properties:
+              concept: { $ref: "#/components/schemas/Concept" }
+              amount: { $ref: "#/components/schemas/Money" }
+              installment_number: { type: [integer, "null"] }
+              legal_cost_id: { type: [integer, "null"] }
+        loan:
+          type: object
+          required: [status, outstanding_principal]
+          properties:
+            status: { $ref: "#/components/schemas/LoanStatus" }
+            outstanding_principal: { $ref: "#/components/schemas/Money" }
+
+    InstallmentDetail:
+      type: object
+      required: [number, due_date, principal, interest, insurance, other_charges, total, closing_balance,
+                 status, paid_on, paid, balance_due, late_interest_due, accrued_unpaid_interest, days_late]
+      properties:
+        number: { type: integer }
+        due_date: { $ref: "#/components/schemas/Date" }
+        principal: { $ref: "#/components/schemas/Money" }
+        interest: { $ref: "#/components/schemas/Money" }
+        insurance: { $ref: "#/components/schemas/Money" }
+        other_charges: { $ref: "#/components/schemas/Money" }
+        total: { $ref: "#/components/schemas/Money" }
+        closing_balance: { $ref: "#/components/schemas/Money" }
+        status: { $ref: "#/components/schemas/InstallmentStatus" }
+        paid_on: { type: [string, "null"], format: date }
+        paid:
+          type: object
+          required: [principal, interest, insurance, late_interest]
+          properties:
+            principal: { $ref: "#/components/schemas/Money" }
+            interest: { $ref: "#/components/schemas/Money" }
+            insurance: { $ref: "#/components/schemas/Money" }
+            late_interest: { $ref: "#/components/schemas/Money" }
+        balance_due: { $ref: "#/components/schemas/Money" }
+        late_interest_due: { $ref: "#/components/schemas/Money" }
+        accrued_unpaid_interest: { $ref: "#/components/schemas/Money" }
+        days_late: { type: integer }
+
+    Statement:
+      type: object
+      required: [as_of, loan, summary, paid_installments, pending_installments]
+      properties:
+        as_of: { $ref: "#/components/schemas/Date" }
+        loan:
+          type: object
+          required: [id, client_id, status, approved_amount, rate_type, rate_percent, term_months,
+                     amortization_type, disbursement_date]
+          properties:
+            id: { type: integer }
+            client_id: { type: integer }
+            status: { $ref: "#/components/schemas/LoanStatus" }
+            approved_amount: { $ref: "#/components/schemas/Money" }
+            rate_type: { $ref: "#/components/schemas/RateType" }
+            rate_percent: { $ref: "#/components/schemas/Percent" }
+            term_months: { type: integer }
+            amortization_type: { $ref: "#/components/schemas/AmortizationType" }
+            disbursement_date: { $ref: "#/components/schemas/Date" }
+        summary:
+          type: object
+          required: [principal_balance, accrued_unpaid_interest, days_past_due, late_interest_due,
+                     legal_costs_due, amount_to_get_current]
+          properties:
+            principal_balance: { $ref: "#/components/schemas/Money" }
+            accrued_unpaid_interest: { $ref: "#/components/schemas/Money" }
+            days_past_due: { type: integer }
+            late_interest_due: { $ref: "#/components/schemas/Money" }
+            legal_costs_due: { $ref: "#/components/schemas/Money" }
+            amount_to_get_current: { $ref: "#/components/schemas/Money" }
+        paid_installments:
+          type: array
+          items: { $ref: "#/components/schemas/InstallmentDetail" }
+        pending_installments:
+          type: array
+          items: { $ref: "#/components/schemas/InstallmentDetail" }
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            details: { description: Lista o objeto con el detalle, según el error }
