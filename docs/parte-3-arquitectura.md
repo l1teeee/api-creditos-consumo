@@ -60,7 +60,7 @@ Alarmas mínimas: errores 5xx del ALB, latencia p95, CPU, conexiones y espacio d
 
 Está en [`infra/main.tf`](../infra/main.tf): task definition con variables y secretos, RDS con cifrado y respaldos automáticos, grupos de seguridad ALB → ECS → RDS, ALB con HTTPS y las tareas programadas. La VPC, las subredes, el certificado y la imagen entran como variables.
 
-La sintaxis HCL está revisada, pero no se ha corrido `terraform validate` ni `plan`. La contraseña de la base la genera Terraform y queda en el estado, así que el estado debe vivir en un backend S3 cifrado y con acceso restringido.
+`terraform validate` pasa (Terraform 1.17.3, proveedor aws 6.75.0), igual que un plan simulado con `terraform test` y proveedores falsos. No se ha corrido `plan` ni `apply` contra una cuenta real de AWS. La contraseña de la base la genera Terraform y queda en el estado, así que el estado debe vivir en un backend S3 cifrado y con acceso restringido.
 
 ## 3.3 Preguntas
 

@@ -364,7 +364,12 @@ resource "aws_ecs_service" "api" {
     rollback = true
   }
 
-  depends_on = [aws_lb_listener.https]
+  depends_on = [
+    aws_lb_listener.https,
+    aws_secretsmanager_secret_version.database_url,
+    aws_iam_role_policy.read_secret,
+    aws_iam_role_policy_attachment.execution,
+  ]
 }
 
 locals {
