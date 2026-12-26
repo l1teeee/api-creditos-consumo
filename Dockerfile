@@ -13,7 +13,7 @@ RUN pip install -r requirements.txt
 
 COPY . .
 
-RUN useradd --system --uid 10001 appuser
+RUN useradd --system --create-home --uid 10001 appuser
 USER appuser
 
 EXPOSE 8000
